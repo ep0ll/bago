@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -368,17 +367,6 @@ func formatTargetSummary(names []string, results map[string]targetResult) string
 		fmt.Fprintf(&b, "  %s: %s\n", name, status)
 	}
 	return b.String()
-}
-
-// immutableSort returns a sorted copy of s without mutating s.
-func immutableSort(s []string) []string {
-	if sort.StringsAreSorted(s) {
-		return s
-	}
-	cpy := make([]string, len(s))
-	copy(cpy, s)
-	sort.Strings(cpy)
-	return cpy
 }
 
 func buildWithJobs[R any](
