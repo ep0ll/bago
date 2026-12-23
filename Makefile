@@ -1,7 +1,9 @@
 .PHONY: build test print list
 
+LDFLAGS := -s -w
+
 build:
-	go build -o bin/bago ./cmd/bago
+	go build -trimpath -ldflags="$(LDFLAGS)" -o bin/bago ./cmd/bago
 
 test:
 	go test -v ./...
