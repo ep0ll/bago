@@ -38,7 +38,8 @@ func Configure(c *bakego.Context) error {
 		WithOutput(bakego.OutputLocal(outDir + "/codegen")).
 		WithLLB(func(ctx *bakego.Context) (llb.State, error) {
 			return llb.Scratch().File(
-				llb.Mkfile("/generated/build-info.txt", 0o644, []byte("tag="+tag+"\n")),
+				llb.Mkdir("/generated", 0o755).
+					Mkfile("/generated/build-info.txt", 0o644, []byte("tag="+tag+"\n")),
 				llb.WithCustomName("generate build-info.txt"),
 			), nil
 		})
