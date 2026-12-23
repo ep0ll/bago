@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"text/tabwriter"
@@ -37,6 +38,7 @@ import (
 const (
 	bakeEnvFileSeparator = "BUILDX_BAKE_PATH_SEPARATOR"
 	bakeEnvFilePath      = "BUILDX_BAKE_FILE"
+	bakeEnvFileRelative  = "BUILDX_BAKE_FILE_RELATIVE_PATHS"
 	sourceDateEpochEnv   = "SOURCE_DATE_EPOCH"
 )
 
@@ -68,6 +70,8 @@ type bakeOptions struct {
 	progress     string
 	print        bool
 	list         string
+	listTargets  bool
+	listVars     bool
 	unrestricted bool
 }
 
@@ -95,6 +99,14 @@ func newBakeCmd() *cobra.Command {
 			if opts.check && opts.callFunc == "" {
 				opts.callFunc = "check"
 			}
+			if opts.list == "" {
+				if opts.listTargets {
+					opts.list = "targets"
+				} else if opts.listVars {
+					opts.list = "variables"
+				}
+			}
+			filesFromEnv := false
 			if len(opts.files) == 0 {
 				envFiles, err := bakeEnvFiles(os.LookupEnv)
 				if err != nil {
@@ -102,11 +114,12 @@ func newBakeCmd() *cobra.Command {
 				}
 				if len(envFiles) > 0 {
 					opts.files = envFiles
+					filesFromEnv = true
 				} else {
 					opts.files = findDefaultBakeFiles()
 				}
 			}
-			return runBake(cmd.Context(), args, opts)
+			return runBake(cmd.Context(), args, opts, filesFromEnv)
 		},
 		SilenceUsage:          true,
 		SilenceErrors:         true,
@@ -135,10 +148,17 @@ func newBakeCmd() *cobra.Command {
 	f.StringVar(&opts.metadataFile, "metadata-file", "", "Write build result metadata to the file")
 	f.BoolVar(&opts.unrestricted, "unrestricted", false, "Allow interpreted bake files to use unrestricted stdlib packages (e.g., os/exec)")
 
+	f.BoolVar(&opts.listTargets, "list-targets", false, "List available targets")
+	_ = f.MarkHidden("list-targets")
+	_ = f.MarkDeprecated("list-targets", "list-targets is deprecated, use list=targets instead")
+	f.BoolVar(&opts.listVars, "list-variables", false, "List defined variables")
+	_ = f.MarkHidden("list-variables")
+	_ = f.MarkDeprecated("list-variables", "list-variables is deprecated, use list=variables instead")
+
 	return cmd
 }
 
-func runBake(ctx context.Context, targets []string, in bakeOptions) error {
+func runBake(ctx context.Context, targets []string, in bakeOptions, filesFromEnv bool) error {
 	if in.print && in.list != "" {
 		return errors.New("--print and --list are mutually exclusive")
 	}
@@ -242,6 +262,24 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 		var err error
 		printer, err = progress.NewPrinter(ctx, os.Stderr, progressMode,
 			progress.WithDesc(progressTextDesc, progressConsoleDesc),
+			progress.WithOnClose(func() {
+				if progressMode == progressui.QuietMode || progressMode == progressui.RawJSONMode {
+					return
+				}
+				warnings := printer.Warnings()
+				if len(warnings) == 0 {
+					return
+				}
+				fmt.Fprintf(os.Stderr, "\n %d warning(s) found (use docker --debug to expand):\n", len(warnings))
+				for _, w := range warnings {
+					if len(w.Short) > 0 {
+						fmt.Fprintf(os.Stderr, " - %s\n", string(w.Short))
+					}
+					if w.URL != "" {
+						fmt.Fprintf(os.Stderr, "   More info: %s\n", w.URL)
+					}
+				}
+			}),
 		)
 		return err
 	}
@@ -249,15 +287,7 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 		return err
 	}
 
-	var (
-		files []bake.File
-		inp   *bake.Input
-	)
-	if url != "" {
-		files, inp, err = bake.ReadRemoteFiles(ctx, nodes, url, in.files, printer)
-	} else {
-		files, err = bake.ReadLocalFiles(in.files, os.Stdin, nil)
-	}
+	files, inp, err := readBakeFiles(ctx, nodes, url, in.files, os.Stdin, printer, filesFromEnv)
 	if err != nil {
 		return err
 	}
@@ -275,6 +305,10 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 		return err
 	}
 	maps.Copy(bctx.Vars, vars)
+
+	if _, err := bakeFileRelativePaths(); err != nil {
+		return err
+	}
 
 	evalStdout := os.Stdout
 	if in.print || in.list != "" {
@@ -321,7 +355,7 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 		}
 		switch list.Type {
 		case "targets":
-			return printTargetList(os.Stdout, list.Format, bctx)
+			return printTargetList(os.Stdout, list.Format, bctx, composeCfg)
 		case "variables":
 			return printVars(os.Stdout, list.Format, bctx)
 		}
@@ -348,6 +382,19 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 				existing.Merge(t)
 			} else {
 				resolved.Targets[t.Name] = t
+			}
+		}
+		if len(overrides) > 0 {
+			composeOvrs, err := parseComposeOverrides(composeCfg.Targets, overrides)
+			if err != nil {
+				return err
+			}
+			for _, t := range composeCfg.Targets {
+				if ovs, ok := composeOvrs[t.Name]; ok && len(ovs) > 0 {
+					if err := resolved.Targets[t.Name].AddOverrides(ovs, &ent); err != nil {
+						return err
+					}
+				}
 			}
 		}
 	}
@@ -722,7 +769,103 @@ func printVars(w io.Writer, format string, bctx *bakego.Context) error {
 	return nil
 }
 
-func printTargetList(w io.Writer, format string, bctx *bakego.Context) error {
+func bakeFileRelativePaths() (bool, error) {
+	v := strings.TrimSpace(os.Getenv(bakeEnvFileRelative))
+	if v == "" {
+		return false, nil
+	}
+	enabled, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, errors.Wrapf(err, "failed to parse %s value %q", bakeEnvFileRelative, v)
+	}
+	return enabled, nil
+}
+
+func readBakeFiles(ctx context.Context, nodes []builder.Node, url string, names []string, stdin io.Reader, pw progress.Writer, filesFromEnv bool) (files []bake.File, inp *bake.Input, err error) {
+	var lnames []string // local (cwd://)
+	var rnames []string // remote
+	var anames []string // all
+	for _, v := range names {
+		if tname, ok := strings.CutPrefix(v, "cwd://"); ok {
+			lnames = append(lnames, tname)
+			anames = append(anames, tname)
+		} else {
+			rnames = append(rnames, v)
+			anames = append(anames, v)
+		}
+	}
+
+	if url != "" {
+		var rfiles []bake.File
+		rfiles, inp, err = bake.ReadRemoteFiles(ctx, nodes, url, rnames, pw)
+		if err != nil {
+			return nil, nil, err
+		}
+		files = append(files, rfiles...)
+	}
+
+	if len(lnames) > 0 || url == "" {
+		var lfiles []bake.File
+		where := ""
+		if filesFromEnv {
+			where = " from " + bakeEnvFilePath + " env"
+		}
+		_ = progress.Wrap("[internal] load local bake definitions"+where, pw.Write, func(sub progress.SubLogger) error {
+			if url != "" {
+				lfiles, err = bake.ReadLocalFiles(lnames, stdin, sub)
+			} else {
+				lfiles, err = bake.ReadLocalFiles(anames, stdin, sub)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		files = append(files, lfiles...)
+	}
+
+	return files, inp, nil
+}
+
+func parseComposeOverrides(targets []*bake.Target, raw []string) (map[string]map[string]bake.Override, error) {
+	out := map[string]map[string]bake.Override{}
+	for _, item := range raw {
+		keyPart, val, hasEq := strings.Cut(item, "=")
+		appendTo := false
+		if strings.HasSuffix(keyPart, "+") {
+			appendTo = true
+			keyPart = strings.TrimSuffix(keyPart, "+")
+		}
+		pattern, field, hasDot := strings.Cut(keyPart, ".")
+		if !hasDot || !hasEq {
+			continue
+		}
+		base, _, _ := strings.Cut(field, ".")
+		for _, t := range targets {
+			if t == nil {
+				continue
+			}
+			if pattern != "*" && pattern != t.Name {
+				continue
+			}
+			if out[t.Name] == nil {
+				out[t.Name] = map[string]bake.Override{}
+			}
+			ov := out[t.Name][field]
+			switch base {
+			case "output", "cache-to", "cache-from", "tags", "platform", "secrets", "ssh", "attest", "entitlements", "network", "annotations", "policy", "no-cache-filter", "ulimits":
+				ov.Append = appendTo
+				ov.ArrValue = append(ov.ArrValue, val)
+			default:
+				ov.Value = val
+			}
+			out[t.Name][field] = ov
+		}
+	}
+	return out, nil
+}
+
+func printTargetList(w io.Writer, format string, bctx *bakego.Context, composeCfg *bake.Config) error {
 	type targetItem struct {
 		Name        string `json:"name"`
 		Kind        string `json:"kind"`
@@ -730,8 +873,11 @@ func printTargetList(w io.Writer, format string, bctx *bakego.Context) error {
 		Description string `json:"description,omitempty"`
 		Group       bool   `json:"group,omitempty"`
 	}
+	seenGroups := map[string]bool{}
+	seenTargets := map[string]bool{}
 	items := make([]targetItem, 0, len(bctx.Groups)+len(bctx.Targets))
 	for _, g := range bctx.Groups {
+		seenGroups[g.Name] = true
 		var members []string
 		for _, t := range g.Targets {
 			if t != nil {
@@ -758,6 +904,7 @@ func printTargetList(w io.Writer, format string, bctx *bakego.Context) error {
 		if strings.HasPrefix(t.Name, "_") {
 			continue
 		}
+		seenTargets[t.Name] = true
 		kind, src := "dockerfile", t.Dockerfile
 		switch {
 		case t.LLB != nil || t.State != nil:
@@ -768,6 +915,34 @@ func printTargetList(w io.Writer, format string, bctx *bakego.Context) error {
 			kind, src = t.Frontend.Kind, t.Frontend.Filename
 		}
 		items = append(items, targetItem{Name: t.Name, Kind: kind, Source: src, Description: t.Description})
+	}
+	if composeCfg != nil {
+		for _, g := range composeCfg.Groups {
+			if seenGroups[g.Name] {
+				continue
+			}
+			desc := g.Description
+			if len(g.Targets) > 0 {
+				members := slices.Clone(g.Targets)
+				slices.Sort(members)
+				if desc != "" {
+					desc += " (" + strings.Join(members, ", ") + ")"
+				} else {
+					desc = strings.Join(members, ", ")
+				}
+			}
+			items = append(items, targetItem{Name: g.Name, Kind: "group", Description: desc, Group: true})
+		}
+		for _, t := range composeCfg.Targets {
+			if strings.HasPrefix(t.Name, "_") || seenTargets[t.Name] {
+				continue
+			}
+			src := ""
+			if t.Dockerfile != nil {
+				src = *t.Dockerfile
+			}
+			items = append(items, targetItem{Name: t.Name, Kind: "compose", Source: src, Description: t.Description})
+		}
 	}
 	slices.SortFunc(items, func(a, b targetItem) int { return cmp.Compare(a.Name, b.Name) })
 	if format == "json" {
