@@ -1,6 +1,10 @@
-FROM alpine:3.21
+FROM alpine:3.21 AS builder
 ARG TAG=dev
 ARG ENV=dev
-COPY --from=gen /generated/build-info.txt /etc/build-info.txt
-RUN echo "api tag=${TAG} env=${ENV}" > /etc/service.txt
+COPY --from=gen /generated/build-info.txt /build/build-info.txt
+RUN echo "api tag=${TAG} env=${ENV}" > /build/service.txt
+
+FROM alpine:3.21 AS final
+COPY --from=builder /build/build-info.txt /etc/build-info.txt
+COPY --from=builder /build/service.txt /etc/service.txt
 CMD ["cat", "/etc/service.txt"]

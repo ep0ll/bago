@@ -25,7 +25,7 @@ func NewBuildKitStageResolver(c *client.Client) *BuildKitStageResolver {
 	return &BuildKitStageResolver{Client: c}
 }
 
-func (r *BuildKitStageResolver) solveOptForFrontend(fe *Frontend) (client.SolveOpt, string, error) {
+func (r *BuildKitStageResolver) solveOptForFrontend(fe *Frontend) (client.SolveOpt, error) {
 	so := client.SolveOpt{
 		Frontend:      "dockerfile.v0",
 		FrontendAttrs: fe.BuildFrontendOpts(""),
@@ -46,7 +46,7 @@ func (r *BuildKitStageResolver) solveOptForFrontend(fe *Frontend) (client.SolveO
 
 	absCtx, err := filepath.Abs(contextDir)
 	if err != nil {
-		return so, "", err
+		return so, err
 	}
 	dfDir := absCtx
 	if fe.Filename != "" && filepath.IsAbs(fe.Filename) {
@@ -56,37 +56,41 @@ func (r *BuildKitStageResolver) solveOptForFrontend(fe *Frontend) (client.SolveO
 
 	ctxFS, err := fsutil.NewFS(absCtx)
 	if err != nil {
-		return so, "", fmt.Errorf("opening context dir %s: %w", absCtx, err)
+		return so, fmt.Errorf("opening context dir %s: %w", absCtx, err)
 	}
 	dfFS, err := fsutil.NewFS(dfDir)
 	if err != nil {
-		return so, "", fmt.Errorf("opening dockerfile dir %s: %w", dfDir, err)
+		return so, fmt.Errorf("opening dockerfile dir %s: %w", dfDir, err)
 	}
 
 	so.LocalMounts = map[string]fsutil.FS{
 		"context":    ctxFS,
 		"dockerfile": dfFS,
 	}
-	return so, absCtx, nil
+	return so, nil
 }
 
-// Outline queries BuildKit's `frontend.outline` subrequest for a Dockerfile or
-// any gateway frontend.
-func (r *BuildKitStageResolver) Outline(ctx context.Context, fe *Frontend, target string) (*Outline, error) {
+func (r *BuildKitStageResolver) solveFrontend(
+	ctx context.Context,
+	fe *Frontend,
+	target, requestID string,
+	onResult func(*gwclient.Result) error,
+) error {
 	if r == nil || r.Client == nil {
-		return nil, fmt.Errorf("BuildKitStageResolver: nil BuildKit client")
+		return fmt.Errorf("BuildKitStageResolver: nil BuildKit client")
 	}
-	so, _, err := r.solveOptForFrontend(fe)
+	so, err := r.solveOptForFrontend(fe)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if target != "" {
 		so.FrontendAttrs["target"] = target
 	}
-	so.FrontendAttrs["requestid"] = "frontend.outline"
-	so.FrontendAttrs["frontend.caps"] = "moby.buildkit.frontend.subrequests+forward"
+	if requestID != "" {
+		so.FrontendAttrs["requestid"] = requestID
+		so.FrontendAttrs["frontend.caps"] = "moby.buildkit.frontend.subrequests+forward"
+	}
 
-	var raw map[string][]byte
 	_, err = r.Client.Build(ctx, so, "bago", func(ctx context.Context, c gwclient.Client) (*gwclient.Result, error) {
 		res, err := c.Solve(ctx, gwclient.SolveRequest{
 			Frontend:    so.Frontend,
@@ -95,9 +99,22 @@ func (r *BuildKitStageResolver) Outline(ctx context.Context, fe *Frontend, targe
 		if err != nil {
 			return nil, err
 		}
-		raw = res.Metadata
+		if err := onResult(res); err != nil {
+			return nil, err
+		}
 		return res, nil
 	}, nil)
+	return err
+}
+
+// Outline queries BuildKit's `frontend.outline` subrequest for a Dockerfile or
+// any gateway frontend.
+func (r *BuildKitStageResolver) Outline(ctx context.Context, fe *Frontend, target string) (*Outline, error) {
+	var raw map[string][]byte
+	err := r.solveFrontend(ctx, fe, target, "frontend.outline", func(res *gwclient.Result) error {
+		raw = res.Metadata
+		return nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("frontend.outline (%s): %w", fe.describe(), err)
 	}
@@ -106,28 +123,11 @@ func (r *BuildKitStageResolver) Outline(ctx context.Context, fe *Frontend, targe
 
 // ListTargets queries BuildKit's `frontend.targets` subrequest.
 func (r *BuildKitStageResolver) ListTargets(ctx context.Context, fe *Frontend) ([]FrontendTarget, error) {
-	if r == nil || r.Client == nil {
-		return nil, fmt.Errorf("BuildKitStageResolver: nil BuildKit client")
-	}
-	so, _, err := r.solveOptForFrontend(fe)
-	if err != nil {
-		return nil, err
-	}
-	so.FrontendAttrs["requestid"] = "frontend.targets"
-	so.FrontendAttrs["frontend.caps"] = "moby.buildkit.frontend.subrequests+forward"
-
 	var raw map[string][]byte
-	_, err = r.Client.Build(ctx, so, "bago", func(ctx context.Context, c gwclient.Client) (*gwclient.Result, error) {
-		res, err := c.Solve(ctx, gwclient.SolveRequest{
-			Frontend:    so.Frontend,
-			FrontendOpt: so.FrontendAttrs,
-		})
-		if err != nil {
-			return nil, err
-		}
+	err := r.solveFrontend(ctx, fe, "", "frontend.targets", func(res *gwclient.Result) error {
 		raw = res.Metadata
-		return res, nil
-	}, nil)
+		return nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("frontend.targets (%s): %w", fe.describe(), err)
 	}
@@ -135,42 +135,24 @@ func (r *BuildKitStageResolver) ListTargets(ctx context.Context, fe *Frontend) (
 }
 
 // StageState solves the specified stage via BuildKit and returns its llb.State
-// so downstream Go, Lumet, or raw LLB targets can build directly on top of it.
+// so downstream Go or raw LLB targets can build directly on top of it.
 func (r *BuildKitStageResolver) StageState(ctx context.Context, stage *StageRef) (llb.State, error) {
-	if r == nil || r.Client == nil {
-		return llb.Scratch(), fmt.Errorf("BuildKitStageResolver: nil BuildKit client")
-	}
 	if stage == nil || stage.Frontend == nil {
 		return llb.Scratch(), fmt.Errorf("BuildKitStageResolver: nil StageRef")
 	}
-	so, _, err := r.solveOptForFrontend(stage.Frontend)
-	if err != nil {
-		return llb.Scratch(), err
-	}
-	if stage.Name != "" {
-		so.FrontendAttrs["target"] = stage.Name
-	}
-
 	var outState llb.State
-	_, err = r.Client.Build(ctx, so, "bago", func(ctx context.Context, c gwclient.Client) (*gwclient.Result, error) {
-		res, err := c.Solve(ctx, gwclient.SolveRequest{
-			Frontend:    so.Frontend,
-			FrontendOpt: so.FrontendAttrs,
-		})
-		if err != nil {
-			return nil, err
-		}
+	err := r.solveFrontend(ctx, stage.Frontend, stage.Name, "", func(res *gwclient.Result) error {
 		ref, err := res.SingleRef()
 		if err != nil {
-			return nil, err
+			return err
 		}
 		st, err := ref.ToState()
 		if err != nil {
-			return nil, err
+			return err
 		}
 		outState = st
-		return res, nil
-	}, nil)
+		return nil
+	})
 	if err != nil {
 		return llb.Scratch(), fmt.Errorf("resolving stage state %s: %w", stage.String(), err)
 	}

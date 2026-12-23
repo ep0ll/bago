@@ -291,14 +291,6 @@ github.com/cyberphone/json-canonicalization/go/src/webpki.org/jsoncanonicalizer
 # github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.0
 ## explicit; go 1.17
 github.com/decred/dcrd/dcrec/secp256k1/v4
-# github.com/dexnore/lumet v0.0.0-20261221175208-3db1dab814ee
-## explicit; go 1.27
-github.com/dexnore/lumet/instructions
-github.com/dexnore/lumet/instructions/add
-github.com/dexnore/lumet/instructions/copy
-github.com/dexnore/lumet/instructions/from
-github.com/dexnore/lumet/instructions/healthcheck
-github.com/dexnore/lumet/instructions/run
 # github.com/digitorus/pkcs7 v0.0.0-20230818184609-3a137a874352
 ## explicit; go 1.13
 github.com/digitorus/pkcs7
@@ -1075,12 +1067,6 @@ github.com/tonistiigi/units
 # github.com/tonistiigi/vt100 v0.0.0-20240514184818-90bafcd6abab
 ## explicit; go 1.12
 github.com/tonistiigi/vt100
-# github.com/traefik/yaegi v0.16.3
-## explicit; go 1.21
-github.com/traefik/yaegi/internal/unsafe2
-github.com/traefik/yaegi/interp
-github.com/traefik/yaegi/stdlib
-github.com/traefik/yaegi/stdlib/generic
 # github.com/transparency-dev/formats v0.1.1
 ## explicit; go 1.25.0
 github.com/transparency-dev/formats/log

@@ -30,10 +30,10 @@ type Frontend struct {
 	Options map[string]string
 }
 
-// Dockerfile constructs a *Frontend backed by a Dockerfile.
-func Dockerfile(filename string, opts ...FrontendOption) *Frontend {
+func newFrontend(kind, source, filename string, opts ...FrontendOption) *Frontend {
 	fe := &Frontend{
-		Kind:      "dockerfile",
+		Kind:      kind,
+		Source:    source,
 		Filename:  filename,
 		Context:   LocalContext("."),
 		BuildArgs: map[string]string{},
@@ -45,20 +45,14 @@ func Dockerfile(filename string, opts ...FrontendOption) *Frontend {
 	return fe
 }
 
+// Dockerfile constructs a *Frontend backed by a Dockerfile.
+func Dockerfile(filename string, opts ...FrontendOption) *Frontend {
+	return newFrontend("dockerfile", "", filename, opts...)
+}
+
 // CustomFrontend constructs a *Frontend backed by any BuildKit gateway frontend image.
 func CustomFrontend(source, filename string, opts ...FrontendOption) *Frontend {
-	fe := &Frontend{
-		Kind:      "gateway",
-		Source:    source,
-		Filename:  filename,
-		Context:   LocalContext("."),
-		BuildArgs: map[string]string{},
-		Options:   map[string]string{},
-	}
-	for _, opt := range opts {
-		opt(fe)
-	}
-	return fe
+	return newFrontend("gateway", source, filename, opts...)
 }
 
 // FrontendOption customizes a *Frontend.

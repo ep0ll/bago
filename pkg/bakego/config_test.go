@@ -45,7 +45,7 @@ func TestPointerInheritanceAndStageLLB(t *testing.T) {
 	tag := c.SetVar("TAG", "v1.2.3")
 
 	common := NewTarget("_common").
-		WithPlatform(PlatformLinuxAMD64, PlatformLinuxARM64).
+		WithPlatform(llb.LinuxAmd64, llb.LinuxArm64).
 		WithLabel("org.opencontainers.image.version", tag).
 		WithOutput(OutputDocker())
 
@@ -108,7 +108,7 @@ func TestPointerInheritanceAndStageLLB(t *testing.T) {
 
 func TestGroupCompositionAndMatrix(t *testing.T) {
 	c := NewContext(context.Background())
-	base := NewTarget("base").WithPlatform(PlatformLinuxAMD64)
+	base := NewTarget("base").WithPlatform(llb.LinuxAmd64)
 
 	targets := c.Matrix(map[string][]string{
 		"service": {"api", "web"},

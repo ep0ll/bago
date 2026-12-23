@@ -4,15 +4,12 @@ go 1.27
 
 require (
 	github.com/containerd/platforms v1.0.0-rc.5
-	github.com/dexnore/lumet v0.0.0-20261221175208-3db1dab814ee
 	github.com/docker/buildx v0.35.0
 	github.com/docker/cli v29.9.3+incompatible
 	github.com/moby/buildkit v0.35.1
 	github.com/opencontainers/image-spec v1.1.1
-	github.com/pkg/errors v0.9.1
 	github.com/spf13/cobra v1.10.2
 	github.com/tonistiigi/fsutil v0.0.0-20261103125000-e075fd9305eb
-	github.com/traefik/yaegi v0.16.3
 )
 
 require (
@@ -142,6 +139,7 @@ require (
 	github.com/opencontainers/go-digest v1.0.0 // indirect
 	github.com/package-url/packageurl-go v0.1.7 // indirect
 	github.com/pelletier/go-toml/v2 v2.4.3 // indirect
+	github.com/pkg/errors v0.9.1 // indirect
 	github.com/planetscale/vtprotobuf v0.6.1-0.20240319094008-0393e58bdf10 // indirect
 	github.com/prometheus/client_golang v1.25.0 // indirect
 	github.com/prometheus/client_model v0.6.3 // indirect

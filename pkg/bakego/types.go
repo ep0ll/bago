@@ -6,15 +6,13 @@ package bakego
 
 import (
 	"context"
-	"fmt"
 	"maps"
 	"slices"
 	"strconv"
 	"strings"
 
-	"github.com/containerd/platforms"
-	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/moby/buildkit/client/llb"
+	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 // Context carries runtime state (CLI flags, variables, BuildKit frontend stage
@@ -114,12 +112,52 @@ func (c *Context) List(name string, fallback ...string) []string {
 	return out
 }
 
-// Target creates, registers, and returns a new *Target.
-func (c *Context) Target(name string) *Target {
+// GetTarget returns the registered target with name, or nil if not found.
+func (c *Context) GetTarget(name string) *Target {
 	for _, t := range c.Targets {
 		if t.Name == name {
 			return t
 		}
+	}
+	return nil
+}
+
+// GetGroup returns the registered group with name, or nil if not found.
+func (c *Context) GetGroup(name string) *Group {
+	for _, g := range c.Groups {
+		if g.Name == name {
+			return g
+		}
+	}
+	return nil
+}
+
+// DeleteTarget removes a target by name and returns true if it existed.
+func (c *Context) DeleteTarget(name string) bool {
+	for i, t := range c.Targets {
+		if t.Name == name {
+			c.Targets = slices.Delete(c.Targets, i, i+1)
+			return true
+		}
+	}
+	return false
+}
+
+// DeleteGroup removes a group by name and returns true if it existed.
+func (c *Context) DeleteGroup(name string) bool {
+	for i, g := range c.Groups {
+		if g.Name == name {
+			c.Groups = slices.Delete(c.Groups, i, i+1)
+			return true
+		}
+	}
+	return false
+}
+
+// Target creates, registers, and returns a new *Target.
+func (c *Context) Target(name string) *Target {
+	if t := c.GetTarget(name); t != nil {
+		return t
 	}
 	t := NewTarget(name)
 	c.Targets = append(c.Targets, t)
@@ -143,13 +181,11 @@ func (c *Context) AddTarget(t *Target) *Target {
 
 // Group creates, registers, and returns a typed *Group referencing *Target values.
 func (c *Context) Group(name string, targets ...*Target) *Group {
-	for _, g := range c.Groups {
-		if g.Name == name {
-			for _, t := range targets {
-				g.Add(t)
-			}
-			return g
+	if g := c.GetGroup(name); g != nil {
+		for _, t := range targets {
+			g.Add(t)
 		}
+		return g
 	}
 	g := &Group{Name: name}
 	for _, t := range targets {
@@ -162,6 +198,24 @@ func (c *Context) Group(name string, targets ...*Target) *Group {
 // Default is shorthand for defining the "default" group with *Target pointers.
 func (c *Context) Default(targets ...*Target) *Group {
 	return c.Group("default", targets...)
+}
+
+var activeContext *Context
+
+// SetActiveContext sets the active *Context used by interpreted Go bake files.
+// It returns a restore function so callers can defer cleanup.
+func SetActiveContext(c *Context) func() {
+	prev := activeContext
+	activeContext = c
+	return func() { activeContext = prev }
+}
+
+// Active returns the currently active *Context (creating a fresh one if unset).
+func Active() *Context {
+	if activeContext == nil {
+		activeContext = NewContext(context.Background())
+	}
+	return activeContext
 }
 
 // Matrix expands a cartesian product over axes and registers each returned *Target.
@@ -429,8 +483,19 @@ func (t *Target) WithTag(tags ...string) *Target {
 	return t
 }
 
-func (t *Target) WithPlatform(ps ...ocispecs.Platform) *Target {
-	t.Platforms = append(t.Platforms, ps...)
+// WithPlatform appends BuildKit LLB platform constraints (such as llb.LinuxAmd64,
+// llb.LinuxArm64, or llb.Platform(p)) to the target.
+func (t *Target) WithPlatform(ps ...llb.ConstraintsOpt) *Target {
+	for _, opt := range ps {
+		if opt == nil {
+			continue
+		}
+		var c llb.Constraints
+		opt.SetConstraintsOption(&c)
+		if c.Platform != nil {
+			t.Platforms = append(t.Platforms, *c.Platform)
+		}
+	}
 	return t
 }
 
@@ -539,25 +604,13 @@ func TargetContext(t *Target) ContextSource      { return targetContext{Target: 
 func StageContext(s *StageRef) ContextSource     { return stageContext{Stage: s} }
 func LLBContext(st llb.State) ContextSource      { return llbContext{State: st} }
 
-// Common OCI platforms as typed Go values.
-var (
-	PlatformLinuxAMD64 = ocispecs.Platform{OS: "linux", Architecture: "amd64"}
-	PlatformLinuxARM64 = ocispecs.Platform{OS: "linux", Architecture: "arm64"}
-	PlatformLinuxARMv7 = ocispecs.Platform{OS: "linux", Architecture: "arm", Variant: "v7"}
-)
-
-// ParsePlatform parses a platform string into a typed ocispecs.Platform.
-func ParsePlatform(s string) (ocispecs.Platform, error) {
-	return platforms.Parse(s)
-}
-
-// MustPlatform parses a platform string or panics on invalid input.
-func MustPlatform(s string) ocispecs.Platform {
-	p, err := platforms.Parse(s)
-	if err != nil {
-		panic(fmt.Sprintf("invalid platform %q: %v", s, err))
+func formatKV(prefix []string, attrs map[string]string) string {
+	parts := make([]string, 0, len(prefix)+len(attrs))
+	parts = append(parts, prefix...)
+	for _, k := range slices.Sorted(maps.Keys(attrs)) {
+		parts = append(parts, k+"="+attrs[k])
 	}
-	return p
+	return strings.Join(parts, ",")
 }
 
 // Output represents a typed BuildKit exporter configuration.
@@ -568,14 +621,11 @@ type Output struct {
 }
 
 func (o Output) String() string {
-	parts := []string{"type=" + o.Type}
+	prefix := []string{"type=" + o.Type}
 	if o.Destination != "" {
-		parts = append(parts, "dest="+o.Destination)
+		prefix = append(prefix, "dest="+o.Destination)
 	}
-	for _, k := range slices.Sorted(maps.Keys(o.Attrs)) {
-		parts = append(parts, k+"="+o.Attrs[k])
-	}
-	return strings.Join(parts, ",")
+	return formatKV(prefix, o.Attrs)
 }
 
 func OutputDocker() Output          { return Output{Type: "docker"} }
@@ -600,11 +650,7 @@ type Cache struct {
 }
 
 func (c Cache) String() string {
-	parts := []string{"type=" + c.Type}
-	for _, k := range slices.Sorted(maps.Keys(c.Attrs)) {
-		parts = append(parts, k+"="+c.Attrs[k])
-	}
-	return strings.Join(parts, ",")
+	return formatKV([]string{"type=" + c.Type}, c.Attrs)
 }
 
 func CacheRegistry(ref, mode string) Cache {
@@ -678,11 +724,7 @@ type Attest struct {
 }
 
 func (a Attest) String() string {
-	parts := []string{"type=" + a.Type}
-	for _, k := range slices.Sorted(maps.Keys(a.Attrs)) {
-		parts = append(parts, k+"="+a.Attrs[k])
-	}
-	return strings.Join(parts, ",")
+	return formatKV([]string{"type=" + a.Type}, a.Attrs)
 }
 
 func AttestSBOM(generator string) Attest {
