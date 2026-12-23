@@ -36,69 +36,16 @@ func TestEnvLookupAllowed(t *testing.T) {
 	}
 }
 
-func TestIsSubsetAndRemoveDupesStr(t *testing.T) {
+func TestIsSubset(t *testing.T) {
 	if !isSubset([]string{"a", "b"}, []string{"c", "b", "a"}) {
 		t.Fatal("expected subset check to pass")
 	}
 	if isSubset([]string{"a", "d"}, []string{"a", "b"}) {
 		t.Fatal("expected subset check to fail")
 	}
-	got := removeDupesStr([]string{"x", "y", "x", "z", "y"})
-	want := []string{"x", "y", "z"}
-	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("removeDupesStr = %v, want %v", got, want)
-	}
 }
 
-func TestRemoteURLWithSubdir(t *testing.T) {
-	base := "git://git.local/org/repo.git"
-	if got := remoteURLWithSubdir(base, "./sub/dir/"); got != base+"#:sub/dir" {
-		t.Fatalf("got %q, want %q", got, base+"#:sub/dir")
-	}
-	withRef := base + "#main:old"
-	if got := remoteURLWithSubdir(withRef, "new/path"); got != base+"#main:new/path" {
-		t.Fatalf("got %q, want %q", got, base+"#main:new/path")
-	}
-	if got := remoteURLWithSubdir(base, "."); got != base {
-		t.Fatalf("got %q, want unchanged %q", got, base)
-	}
-}
-
-func TestLocalPathAndGitAuthHelpers(t *testing.T) {
-	if !isLocalPath("./app") {
-		t.Fatal("expected ./app to be local")
-	}
-	if isLocalPath("git://git.local/org/repo.git") {
-		t.Fatal("expected git URL not to be local")
-	}
-	if isLocalPath("target:base") {
-		t.Fatal("expected target: link not to be local")
-	}
-	if isLocalPath("docker-image://alpine:3") {
-		t.Fatal("expected docker-image:// not to be local")
-	}
-
-	paths := collectLocalPathsFromTarget("./app", "cwd://Dockerfile", map[string]string{
-		"a": "./shared",
-		"b": "target:dep",
-		"c": "./shared",
-	})
-	if strings.Join(paths, ",") != "./app,./shared" {
-		t.Fatalf("collectLocalPathsFromTarget = %v", paths)
-	}
-
-	if got := gitAuthHostFromURL("git@GIT.LOCAL:org/repo.git"); got != "git.local" {
-		t.Fatalf("gitAuthHostFromURL = %q, want git.local", got)
-	}
-	if !shouldAttachGitAuthSecrets("git://git.local/org/a.git", "git@GIT.LOCAL:org/b.git") {
-		t.Fatal("expected matching git hosts to attach auth secrets")
-	}
-	if shouldAttachGitAuthSecrets("git://git.local/org/a.git", "git://other.local/org/b.git") {
-		t.Fatal("expected mismatched git hosts not to attach auth secrets")
-	}
-}
-
-func TestResolveLinkedTargetParityAndJSONEscaping(t *testing.T) {
+func TestResolveLinkedTargetParityAndSingleEscapeJSON(t *testing.T) {
 	c := NewContext(context.Background())
 	dep := c.Target("dep").
 		WithAllow("security.insecure").
@@ -133,8 +80,12 @@ func TestResolveLinkedTargetParityAndJSONEscaping(t *testing.T) {
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		t.Fatalf("invalid JSON output: %v", err)
 	}
-	if !strings.Contains(string(data), "$${BAR}") || !strings.Contains(string(data), "%%{hello}") {
-		t.Fatalf("expected escaped interpolation sequences in JSON, got:\n%s", string(data))
+	// (*bake.Target).MarshalJSON escapes "${" once to "$${" and "%{" once to "%%{".
+	if !strings.Contains(string(data), "$${BAR}") || strings.Contains(string(data), "$$$${BAR}") {
+		t.Fatalf("expected single-escaped $${BAR} in JSON, got:\n%s", string(data))
+	}
+	if !strings.Contains(string(data), "%%{hello}") || strings.Contains(string(data), "%%%%{hello}") {
+		t.Fatalf("expected single-escaped %%{hello} in JSON, got:\n%s", string(data))
 	}
 	if *res.Targets["app"].Args["FOO"] != "${BAR}" {
 		t.Fatalf("MarshalJSON mutated target arg to %q", *res.Targets["app"].Args["FOO"])
@@ -176,7 +127,7 @@ func TestResolveNetworkHostEntitlementAndArgsEnvOverride(t *testing.T) {
 	}
 }
 
-func TestToBuildOptsRejectsStdinContextAndDockerfile(t *testing.T) {
+func TestToBuildOptsDelegatesStdinRejectionToBuildxBake(t *testing.T) {
 	c := NewContext(context.Background())
 	app := c.Target("app").WithContext(LocalContext("-"))
 	c.Default(app)

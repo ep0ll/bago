@@ -142,7 +142,7 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 	if in.print && in.list != "" {
 		return errors.New("--print and --list are mutually exclusive")
 	}
-	_, cmdContext, targets := bakeArgs(targets, func(s string) bool {
+	url, cmdContext, targets := bakeArgs(targets, func(s string) bool {
 		return strings.Contains(s, "://") || strings.HasPrefix(s, "git@")
 	})
 	if len(targets) == 0 {
@@ -199,6 +199,72 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 	ent.FSRead = append(ent.FSRead, wd)
 	ent.FSWrite = append(ent.FSWrite, wd)
 
+	// Initialize docker CLI and builder only when reading remote bake files or building.
+	var (
+		dockerCli           *command.DockerCli
+		b                   *builder.Builder
+		nodes               []builder.Node
+		progressTextDesc    string
+		progressConsoleDesc string
+	)
+	if url != "" || (!in.print && in.list == "") {
+		dockerCli, err = command.NewDockerCli()
+		if err != nil {
+			return err
+		}
+		if err := dockerCli.Initialize(flags.NewClientOptions()); err != nil {
+			return err
+		}
+		b, err = builder.New(dockerCli,
+			builder.WithName(in.builder),
+			builder.WithContextPathHash(wd),
+		)
+		if err != nil {
+			return err
+		}
+		nodes, err = b.LoadNodes(ctx)
+		if err != nil {
+			return err
+		}
+		progressTextDesc = fmt.Sprintf("building with %q instance using %s driver", b.Name, b.Driver)
+		progressConsoleDesc = fmt.Sprintf("%s:%s", b.Driver, b.Name)
+	}
+
+	progressMode := progressui.DisplayMode(in.progress)
+	var printer *progress.Printer
+	defer func() {
+		if printer != nil {
+			_ = printer.Wait()
+		}
+	}()
+
+	makePrinter := func() error {
+		var err error
+		printer, err = progress.NewPrinter(ctx, os.Stderr, progressMode,
+			progress.WithDesc(progressTextDesc, progressConsoleDesc),
+		)
+		return err
+	}
+	if err := makePrinter(); err != nil {
+		return err
+	}
+
+	var (
+		files []bake.File
+		inp   *bake.Input
+	)
+	if url != "" {
+		files, inp, err = bake.ReadRemoteFiles(ctx, nodes, url, in.files, printer)
+	} else {
+		files, err = bake.ReadLocalFiles(in.files, os.Stdin, nil)
+	}
+	if err != nil {
+		return err
+	}
+	if len(files) == 0 {
+		return errors.New("couldn't find a bake definition")
+	}
+
 	bctx := bakego.NewContext(ctx)
 	bctx.Builder = in.builder
 	bctx.Defaults["BAKE_CMD_CONTEXT"] = cmdContext
@@ -210,26 +276,45 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 	}
 	maps.Copy(bctx.Vars, vars)
 
-	if len(in.files) == 0 {
-		return errors.New("couldn't find a bake definition")
-	}
-
 	evalStdout := os.Stdout
 	if in.print || in.list != "" {
 		evalStdout = os.Stderr
 	}
-	if err := eval.EvalFiles(bctx, in.files, eval.Options{
+	evaluator := eval.New(eval.Options{
 		Stdin:        os.Stdin,
 		Stdout:       evalStdout,
 		Stderr:       os.Stderr,
 		Env:          os.Environ(),
 		Unrestricted: in.unrestricted,
-	}); err != nil {
-		return err
+	})
+
+	var composeFiles []bake.File
+	for _, f := range files {
+		lower := strings.ToLower(f.Name)
+		if strings.HasSuffix(lower, ".yml") || strings.HasSuffix(lower, ".yaml") {
+			composeFiles = append(composeFiles, f)
+			continue
+		}
+		if strings.HasSuffix(lower, ".hcl") || strings.HasSuffix(lower, ".json") {
+			return fmt.Errorf("%s: HCL/JSON bake files are not evaluated by bago; use Go (.go) or Compose (.yml/.yaml) files", f.Name)
+		}
+		if err := evaluator.EvalSource(bctx, f.Name, string(f.Data)); err != nil {
+			return err
+		}
 	}
 
+	var composeCfg *bake.Config
+	if len(composeFiles) > 0 {
+		composeCfg, err = bake.ParseComposeFiles(composeFiles, vars)
+		if err != nil {
+			return errors.Wrap(err, "failed to parse compose file")
+		}
+	}
 
 	if in.list != "" {
+		if err := printer.Wait(); err != nil {
+			return err
+		}
 		list, err := parseList(in.list)
 		if err != nil {
 			return err
@@ -244,7 +329,27 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 
 	resolved, err := bctx.Resolve(targets, overrides, &ent)
 	if err != nil {
-		return err
+		if composeCfg == nil {
+			return err
+		}
+		resolved = &bakego.ResolvedResult{
+			Targets: map[string]*bake.Target{},
+			Groups:  map[string]*bake.Group{},
+		}
+	}
+	if composeCfg != nil {
+		for _, g := range composeCfg.Groups {
+			if _, exists := resolved.Groups[g.Name]; !exists {
+				resolved.Groups[g.Name] = g
+			}
+		}
+		for _, t := range composeCfg.Targets {
+			if existing, exists := resolved.Targets[t.Name]; exists {
+				existing.Merge(t)
+			} else {
+				resolved.Targets[t.Name] = t
+			}
+		}
 	}
 
 	if sde := os.Getenv(sourceDateEpochEnv); sde != "" {
@@ -263,12 +368,15 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 		}
 	}
 
-	bo, err := resolved.ToBuildOpts(nil)
+	bo, err := resolved.ToBuildOpts(inp)
 	if err != nil {
 		return err
 	}
 
 	if in.print {
+		if err := printer.Wait(); err != nil {
+			return err
+		}
 		dt, err := resolved.MarshalJSON()
 		if err != nil {
 			return err
@@ -282,14 +390,6 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 			opt.Policy = []buildflags.PolicyConfig{{Disabled: true}}
 			bo[k] = opt
 		}
-	}
-
-	dockerCli, err := command.NewDockerCli()
-	if err != nil {
-		return err
-	}
-	if err := dockerCli.Initialize(flags.NewClientOptions()); err != nil {
-		return err
 	}
 
 	authProvider := authprovider.NewDockerAuthProvider(authprovider.DockerAuthProviderConfig{
@@ -315,40 +415,6 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 			}
 		}
 		bo[k] = opt
-	}
-
-	b, err := builder.New(dockerCli,
-		builder.WithName(in.builder),
-		builder.WithContextPathHash(wd),
-	)
-	if err != nil {
-		return err
-	}
-	nodes, err := b.LoadNodes(ctx)
-	if err != nil {
-		return err
-	}
-
-	progressMode := progressui.DisplayMode(in.progress)
-	var printer *progress.Printer
-	defer func() {
-		if printer != nil {
-			_ = printer.Wait()
-		}
-	}()
-
-	makePrinter := func() error {
-		var err error
-		printer, err = progress.NewPrinter(ctx, os.Stderr, progressMode,
-			progress.WithDesc(
-				fmt.Sprintf("building with %q instance using %s driver", b.Name, b.Driver),
-				fmt.Sprintf("%s:%s", b.Driver, b.Name),
-			),
-		)
-		return err
-	}
-	if err := makePrinter(); err != nil {
-		return err
 	}
 
 	exp, err := ent.Validate(bo)

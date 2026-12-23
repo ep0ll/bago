@@ -293,18 +293,6 @@ func (c *Context) Resolve(requested, overrides []string, ent *bake.EntitlementCo
 // ToBuildOpts converts resolved bake targets into buildx build.Options, wiring
 // LLB states onto Inputs.ContextState and NamedContexts[name].State.
 func (r *ResolvedResult) ToBuildOpts(inp *bake.Input) (map[string]build.Options, error) {
-	for name, t := range r.Targets {
-		if t == nil {
-			continue
-		}
-		if t.Context != nil && *t.Context == "-" {
-			return nil, fmt.Errorf("target %q: context cannot be '-'", name)
-		}
-		if t.Dockerfile != nil && *t.Dockerfile == "-" {
-			return nil, fmt.Errorf("target %q: dockerfile cannot be '-'", name)
-		}
-	}
-
 	for name := range r.LLBStates {
 		t := r.Targets[name]
 		if t == nil {
@@ -321,34 +309,6 @@ func (r *ResolvedResult) ToBuildOpts(inp *bake.Input) (map[string]build.Options,
 	bo, err := bake.TargetsToBuildOpt(r.Targets, inp)
 	if err != nil {
 		return nil, err
-	}
-
-	for name, t := range r.Targets {
-		if t == nil {
-			continue
-		}
-		opt, ok := bo[name]
-		if !ok {
-			continue
-		}
-		if len(t.Entitlements) > 0 {
-			opt.Allow = dedupStrings(append(opt.Allow, t.Entitlements...))
-		}
-		if len(t.Annotations) > 0 && len(opt.Exports) > 0 {
-			for i := range opt.Exports {
-				if opt.Exports[i].Attrs == nil {
-					opt.Exports[i].Attrs = map[string]string{}
-				}
-				for _, ann := range t.Annotations {
-					if k, v, ok := strings.Cut(ann, "="); ok {
-						if _, exists := opt.Exports[i].Attrs["annotation."+k]; !exists {
-							opt.Exports[i].Attrs["annotation."+k] = v
-						}
-					}
-				}
-			}
-		}
-		bo[name] = opt
 	}
 
 	for name, st := range r.LLBStates {
@@ -382,8 +342,9 @@ func (r *ResolvedResult) ToBuildOpts(inp *bake.Input) (map[string]build.Options,
 	return bo, nil
 }
 
-// MarshalJSON renders the resolved programmable build graph as JSON, escaping
-// HCL interpolation sequences (${ and %{) without mutating r.Targets.
+// MarshalJSON renders the resolved programmable build graph as JSON.
+// Individual targets use (*bake.Target).MarshalJSON directly, which escapes
+// HCL interpolation sequences (${ and %{).
 func (r *ResolvedResult) MarshalJSON() ([]byte, error) {
 	stageMap := map[string]string{}
 	for name, ref := range r.StageRefs {
@@ -395,23 +356,6 @@ func (r *ResolvedResult) MarshalJSON() ([]byte, error) {
 	}
 	sort.Strings(llbNames)
 
-	escapedTargets := make(map[string]*bake.Target, len(r.Targets))
-	for name, t := range r.Targets {
-		if t == nil {
-			continue
-		}
-		cp := *t
-		cp.Annotations = escapeStringSlice(t.Annotations)
-		cp.Labels = escapeStringPtrMap(t.Labels)
-		cp.Args = escapeStringPtrMap(t.Args)
-		cp.ExtraHosts = escapeStringPtrMap(t.ExtraHosts)
-		if t.DockerfileInline != nil {
-			esc := escapeBakeInterp(*t.DockerfileInline)
-			cp.DockerfileInline = &esc
-		}
-		escapedTargets[name] = &cp
-	}
-
 	def := struct {
 		Group  map[string]*bake.Group  `json:"group,omitempty"`
 		Target map[string]*bake.Target `json:"target"`
@@ -420,7 +364,7 @@ func (r *ResolvedResult) MarshalJSON() ([]byte, error) {
 		Linked map[string]bool         `json:"linked,omitempty"`
 	}{
 		Group:  r.Groups,
-		Target: escapedTargets,
+		Target: r.Targets,
 		LLB:    llbNames,
 		Stages: stageMap,
 		Linked: r.Linked,
@@ -654,15 +598,15 @@ func normalizeBakeTarget(bt *bake.Target) {
 	if bt == nil {
 		return
 	}
-	bt.Tags = removeDupesStr(bt.Tags)
-	bt.Platforms = removeDupesStr(bt.Platforms)
-	bt.Annotations = removeDupesStr(bt.Annotations)
-	bt.NoCacheFilter = removeDupesStr(bt.NoCacheFilter)
-	bt.Ulimits = removeDupesStr(bt.Ulimits)
+	bt.Tags = dedupStrings(bt.Tags)
+	bt.Platforms = dedupStrings(bt.Platforms)
+	bt.Annotations = dedupStrings(bt.Annotations)
+	bt.NoCacheFilter = dedupStrings(bt.NoCacheFilter)
+	bt.Ulimits = dedupStrings(bt.Ulimits)
 	if bt.NetworkMode != nil && *bt.NetworkMode == "host" {
 		bt.Entitlements = append(bt.Entitlements, "network.host")
 	}
-	bt.Entitlements = removeDupesStr(bt.Entitlements)
+	bt.Entitlements = dedupStrings(bt.Entitlements)
 	for k, v := range bt.Contexts {
 		if v == "" {
 			delete(bt.Contexts, k)
