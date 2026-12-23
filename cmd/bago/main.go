@@ -115,8 +115,6 @@ func newBakeCmd() *cobra.Command {
 				if len(envFiles) > 0 {
 					opts.files = envFiles
 					filesFromEnv = true
-				} else {
-					opts.files = findDefaultBakeFiles()
 				}
 			}
 			return runBake(cmd.Context(), args, opts, filesFromEnv)
@@ -285,6 +283,10 @@ func runBake(ctx context.Context, targets []string, in bakeOptions, filesFromEnv
 	}
 	if err := makePrinter(); err != nil {
 		return err
+	}
+
+	if url == "" && len(in.files) == 0 {
+		in.files = findDefaultBakeFiles()
 	}
 
 	files, inp, err := readBakeFiles(ctx, nodes, url, in.files, os.Stdin, printer, filesFromEnv)
