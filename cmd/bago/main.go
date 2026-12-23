@@ -15,6 +15,7 @@ import (
 
 	"github.com/containerd/platforms"
 	"github.com/dexnore/bago/pkg/bakego"
+	"github.com/dexnore/bago/pkg/eval"
 	"github.com/docker/buildx/bake"
 	"github.com/docker/buildx/build"
 	"github.com/docker/buildx/builder"
@@ -65,6 +66,7 @@ type bakeOptions struct {
 	progress     string
 	print        bool
 	list         string
+	unrestricted bool
 }
 
 func main() {
@@ -192,7 +194,6 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 	}
 	maps.Copy(bctx.Vars, vars)
 
-	// TODO: invoke your Yaegi evaluator with (bctx, in.files) to populate targets and groups.
 	if len(in.files) == 0 {
 		return errors.New("couldn't find a bake definition")
 	}
