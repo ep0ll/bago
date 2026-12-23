@@ -123,6 +123,7 @@ func newBakeCmd() *cobra.Command {
 	f.BoolVar(&opts.print, "print", false, "Print the options without building")
 	f.StringVar(&opts.list, "list", "", `List targets or variables ("targets", "variables", or "type=targets,format=json")`)
 	f.StringVar(&opts.metadataFile, "metadata-file", "", "Write build result metadata to the file")
+	f.BoolVar(&opts.unrestricted, "unrestricted", false, "Allow interpreted bake files to use unrestricted stdlib packages (e.g., os/exec)")
 
 	return cmd
 }
@@ -195,6 +196,21 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 	if len(in.files) == 0 {
 		return errors.New("couldn't find a bake definition")
 	}
+
+	evalStdout := os.Stdout
+	if in.print || in.list != "" {
+		evalStdout = os.Stderr
+	}
+	if err := eval.EvalFiles(bctx, in.files, eval.Options{
+		Stdin:        os.Stdin,
+		Stdout:       evalStdout,
+		Stderr:       os.Stderr,
+		Env:          os.Environ(),
+		Unrestricted: in.unrestricted,
+	}); err != nil {
+		return err
+	}
+
 
 	if in.list != "" {
 		list, err := parseList(in.list)
