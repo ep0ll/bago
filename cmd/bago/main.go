@@ -149,7 +149,8 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 		targets = []string{"default"}
 	}
 
-	if _, err := parseBakeJobs(in.jobs); err != nil {
+	jobs, err := parseBakeJobs(in.jobs)
+	if err != nil {
 		return err
 	}
 
@@ -369,18 +370,35 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 		}
 	}
 
-	resp, buildErr := build.Build(ctx, nodes, bo, dockerutil.NewClient(dockerCli), confutil.NewConfig(dockerCli), printer)
+	dockerClient := dockerutil.NewClient(dockerCli)
+	cfg := confutil.NewConfig(dockerCli)
+	names := slices.Sorted(maps.Keys(bo))
+
+	resp, targetResults, buildErr := buildWithJobs(ctx, jobs, names, func(runCtx context.Context, batch []string) (map[string]map[string]string, error) {
+		sub := make(map[string]build.Options, len(batch))
+		for _, n := range batch {
+			sub[n] = bo[n]
+		}
+		r, err := build.Build(runCtx, nodes, sub, dockerClient, cfg, printer)
+		out := make(map[string]map[string]string, len(r))
+		for k, v := range r {
+			if v != nil {
+				out[k] = v.ExporterResponse
+			}
+		}
+		return out, err
+	})
+	if buildErr != nil && len(targetResults) > 0 {
+		fmt.Fprintf(os.Stderr, "\nTarget results:\n%s", formatTargetSummary(names, targetResults))
+	}
 	if waitErr := printer.Wait(); buildErr == nil {
 		buildErr = waitErr
 	}
-	if buildErr != nil {
-		return buildErr
-	}
 
-	if in.metadataFile != "" {
+	if in.metadataFile != "" && (buildErr == nil || jobs.Mode == "defer-error") {
 		dt := make(map[string]any, len(resp))
-		for name, r := range resp {
-			dt[name] = decodeExporterResponse(r.ExporterResponse)
+		for name, er := range resp {
+			dt[name] = decodeExporterResponse(er)
 		}
 		if callFunc == nil {
 			if warnings := printer.Warnings(); len(warnings) > 0 && confutil.MetadataWarningsEnabled() {
@@ -388,8 +406,14 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 			}
 		}
 		if err := writeMetadataFile(in.metadataFile, dt); err != nil {
+			if buildErr != nil {
+				return fmt.Errorf("%w; writing metadata: %v", buildErr, err)
+			}
 			return err
 		}
+	}
+	if buildErr != nil {
+		return buildErr
 	}
 
 	var callFormatJSON bool
@@ -400,7 +424,6 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 	var sep bool
 	var exitCode int
 
-	names := slices.Sorted(maps.Keys(bo))
 	for _, name := range names {
 		req := bo[name]
 		if req.CallFunc == nil {
@@ -414,10 +437,7 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 			cfIgnoreStatus = callFunc.IgnoreStatus
 		}
 
-		var res map[string]string
-		if sp := resp[name]; sp != nil {
-			res = sp.ExporterResponse
-		}
+		res := resp[name]
 
 		if callFormatJSON {
 			jsonResults[name] = map[string]any{}
@@ -484,8 +504,8 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 	}
 
 	for _, name := range names {
-		if sp := resp[name]; sp != nil {
-			if v, ok := sp.ExporterResponse["frontend.result.inlinemessage"]; ok && v != "" {
+		if er := resp[name]; er != nil {
+			if v, ok := er["frontend.result.inlinemessage"]; ok && v != "" {
 				fmt.Fprintf(os.Stdout, "\n# %s\n%s\n", name, v)
 			}
 		}

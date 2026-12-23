@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -123,5 +125,40 @@ func TestPrintCallResult(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), `"warnings"`) {
 		t.Fatalf("unexpected json output: %q", buf.String())
+	}
+}
+
+func TestRunTargetsWithJobsAndSummary(t *testing.T) {
+	got, results, err := runTargetsWithJobs(context.Background(), bakeJobOptions{Mode: "defer-error", Parallel: 2}, []string{"a", "b", "c"}, func(ctx context.Context, name string) (string, error) {
+		if name == "b" {
+			return "", errors.New("boom")
+		}
+		return "ok:" + name, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("expected boom error, got %v", err)
+	}
+	if got["a"] != "ok:a" || got["c"] != "ok:c" {
+		t.Fatalf("expected healthy targets to finish in defer-error mode, got %v", got)
+	}
+	summary := formatTargetSummary([]string{"a", "b", "c"}, results)
+	for _, want := range []string{"a: succeeded", "b: failed", "c: succeeded"} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("summary %q missing %q", summary, want)
+		}
+	}
+}
+
+func TestBuildWithJobsFastPath(t *testing.T) {
+	calls := 0
+	got, results, err := buildWithJobs(context.Background(), bakeJobOptions{Mode: "fail-fast", Parallel: 0}, []string{"api", "web"}, func(ctx context.Context, batch []string) (map[string]string, error) {
+		calls++
+		if len(batch) != 2 {
+			t.Fatalf("expected single batched call, got %v", batch)
+		}
+		return map[string]string{"api": "1", "web": "2"}, nil
+	})
+	if err != nil || calls != 1 || results != nil || len(got) != 2 {
+		t.Fatalf("unexpected fast path result: calls=%d results=%v got=%v err=%v", calls, results, got, err)
 	}
 }

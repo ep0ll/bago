@@ -380,3 +380,25 @@ func immutableSort(s []string) []string {
 	sort.Strings(cpy)
 	return cpy
 }
+
+func buildWithJobs[R any](
+	ctx context.Context,
+	jobs bakeJobOptions,
+	names []string,
+	run func(ctx context.Context, batch []string) (map[string]R, error),
+) (map[string]R, map[string]targetResult, error) {
+	if jobs.Mode == "fail-fast" && jobs.Parallel == 0 {
+		r, err := run(ctx, names)
+		return r, nil, err
+	}
+	perTarget, results, err := runTargetsWithJobs(ctx, jobs, names, func(runCtx context.Context, name string) (R, error) {
+		var zero R
+		r, err := run(runCtx, []string{name})
+		if err != nil {
+			return zero, err
+		}
+		return r[name], nil
+	})
+	return perTarget, results, err
+}
+
