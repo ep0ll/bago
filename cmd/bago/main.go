@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -58,6 +59,7 @@ type bakeOptions struct {
 	exportPush   bool
 	exportLoad   bool
 	callFunc     string
+	jobs         string
 	check        bool
 	noCache      bool
 	noCacheSet   bool
@@ -71,6 +73,10 @@ type bakeOptions struct {
 
 func main() {
 	if err := newBakeCmd().Execute(); err != nil {
+		var ec interface{ ExitCode() int }
+		if errors.As(err, &ec) {
+			os.Exit(ec.ExitCode())
+		}
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
@@ -80,8 +86,9 @@ func newBakeCmd() *cobra.Command {
 	var opts bakeOptions
 
 	cmd := &cobra.Command{
-		Use:   "bago [OPTIONS] [TARGET...]",
-		Short: "Programmable docker buildx bake in Go using BuildKit LLB",
+		Use:     "bago [OPTIONS] [TARGET...]",
+		Aliases: []string{"f"},
+		Short:   "Programmable docker buildx bake in Go using BuildKit LLB",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts.noCacheSet = cmd.Flags().Lookup("no-cache").Changed
 			opts.pullSet = cmd.Flags().Lookup("pull").Changed
@@ -116,6 +123,7 @@ func newBakeCmd() *cobra.Command {
 	f.StringArrayVar(&opts.overrides, "set", nil, `Override target value (e.g., "targetpattern.key=value")`)
 	f.StringArrayVar(&opts.vars, "var", nil, `Set a variable value (e.g., "name=value")`)
 	f.StringVar(&opts.callFunc, "call", "", `Set method for evaluating build ("check", "outline", "targets")`)
+	f.StringVarP(&opts.jobs, "jobs", "j", "fail-fast", `Set target execution behavior (format: "N" or "mode[,parallel=N]")`)
 	f.BoolVar(&opts.check, "check", false, `Shorthand for "--call=check"`)
 	f.StringArrayVar(&opts.allow, "allow", nil, "Allow build to access specified resources")
 	f.StringVar(&opts.builder, "builder", "", "Override the configured builder instance")
@@ -134,8 +142,15 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 	if in.print && in.list != "" {
 		return errors.New("--print and --list are mutually exclusive")
 	}
+	_, cmdContext, targets := bakeArgs(targets, func(s string) bool {
+		return strings.Contains(s, "://") || strings.HasPrefix(s, "git@")
+	})
 	if len(targets) == 0 {
 		targets = []string{"default"}
+	}
+
+	if _, err := parseBakeJobs(in.jobs); err != nil {
+		return err
 	}
 
 	callFunc, err := buildflags.ParseCallFunc(in.callFunc)
@@ -185,7 +200,7 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 
 	bctx := bakego.NewContext(ctx)
 	bctx.Builder = in.builder
-	bctx.Defaults["BAKE_CMD_CONTEXT"] = "cwd://"
+	bctx.Defaults["BAKE_CMD_CONTEXT"] = cmdContext
 	bctx.Defaults["BAKE_LOCAL_PLATFORM"] = platforms.Format(platforms.DefaultSpec())
 
 	vars, err := parseBakeVars(in.vars)
@@ -247,17 +262,17 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 		}
 	}
 
+	bo, err := resolved.ToBuildOpts(nil)
+	if err != nil {
+		return err
+	}
+
 	if in.print {
 		dt, err := resolved.MarshalJSON()
 		if err != nil {
 			return err
 		}
 		_, err = fmt.Fprintln(os.Stdout, string(dt))
-		return err
-	}
-
-	bo, err := resolved.ToBuildOpts(nil)
-	if err != nil {
 		return err
 	}
 
@@ -286,6 +301,16 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 				Name:         callFunc.Name,
 				Format:       callFunc.Format,
 				IgnoreStatus: callFunc.IgnoreStatus,
+			}
+		} else if opt.CallFunc != nil {
+			cf, err := buildflags.ParseCallFunc(opt.CallFunc.Name)
+			if err != nil {
+				return err
+			}
+			if cf == nil {
+				opt.CallFunc = nil
+			} else {
+				opt.CallFunc.Name = cf.Name
 			}
 		}
 		bo[k] = opt
@@ -355,23 +380,118 @@ func runBake(ctx context.Context, targets []string, in bakeOptions) error {
 	if in.metadataFile != "" {
 		dt := make(map[string]any, len(resp))
 		for name, r := range resp {
-			dt[name] = r.ExporterResponse
+			dt[name] = decodeExporterResponse(r.ExporterResponse)
 		}
-		raw, err := json.MarshalIndent(dt, "", "  ")
-		if err != nil {
-			return err
+		if callFunc == nil {
+			if warnings := printer.Warnings(); len(warnings) > 0 && confutil.MetadataWarningsEnabled() {
+				dt["buildx.build.warnings"] = warnings
+			}
 		}
-		if err := os.WriteFile(in.metadataFile, raw, 0o644); err != nil {
+		if err := writeMetadataFile(in.metadataFile, dt); err != nil {
 			return err
 		}
 	}
 
-	for _, name := range slices.Sorted(maps.Keys(resp)) {
+	var callFormatJSON bool
+	jsonResults := map[string]map[string]any{}
+	if callFunc != nil {
+		callFormatJSON = callFunc.Format == "json"
+	}
+	var sep bool
+	var exitCode int
+
+	names := slices.Sorted(maps.Keys(bo))
+	for _, name := range names {
+		req := bo[name]
+		if req.CallFunc == nil {
+			continue
+		}
+		cfName := req.CallFunc.Name
+		cfFormat := req.CallFunc.Format
+		cfIgnoreStatus := req.CallFunc.IgnoreStatus
+		if callFunc != nil {
+			cfFormat = callFunc.Format
+			cfIgnoreStatus = callFunc.IgnoreStatus
+		}
+
+		var res map[string]string
+		if sp := resp[name]; sp != nil {
+			res = sp.ExporterResponse
+		}
+
+		if callFormatJSON {
+			jsonResults[name] = map[string]any{}
+			var buf bytes.Buffer
+			if code, err := printCallResult(&buf, cfName, cfFormat, cfIgnoreStatus, res); err != nil {
+				jsonResults[name]["error"] = err.Error()
+				exitCode = 1
+			} else if code != 0 && exitCode == 0 {
+				exitCode = code
+			}
+			m := map[string]*json.RawMessage{}
+			if err := json.Unmarshal(buf.Bytes(), &m); err == nil {
+				for k, v := range m {
+					jsonResults[name][k] = v
+				}
+			} else if buf.Len() > 0 {
+				jsonResults[name][cfName] = json.RawMessage(buf.Bytes())
+			}
+		} else {
+			if sep {
+				fmt.Fprintln(os.Stdout)
+			} else {
+				sep = true
+			}
+			fmt.Fprintf(os.Stdout, "%s\n", name)
+			if t := resolved.Targets[name]; t != nil && t.Description != "" {
+				fmt.Fprintf(os.Stdout, "%s\n", t.Description)
+			}
+			fmt.Fprintln(os.Stdout)
+			if code, err := printCallResult(os.Stdout, cfName, cfFormat, cfIgnoreStatus, res); err != nil {
+				fmt.Fprintf(os.Stdout, "error: %v\n", err)
+				exitCode = 1
+			} else if code != 0 && exitCode == 0 {
+				exitCode = code
+			}
+		}
+	}
+
+	if callFormatJSON {
+		out := struct {
+			Group  map[string]*bake.Group    `json:"group,omitempty"`
+			Target map[string]map[string]any `json:"target"`
+		}{
+			Group:  resolved.Groups,
+			Target: map[string]map[string]any{},
+		}
+		for name, def := range resolved.Targets {
+			out.Target[name] = map[string]any{
+				"build": def,
+			}
+			if res, ok := jsonResults[name]; ok {
+				printName := bo[name].CallFunc.Name
+				if printName == "lint" {
+					printName = "check"
+				}
+				out.Target[name][printName] = res
+			}
+		}
+		dt, err := json.MarshalIndent(out, "", "  ")
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(os.Stdout, string(dt))
+	}
+
+	for _, name := range names {
 		if sp := resp[name]; sp != nil {
 			if v, ok := sp.ExporterResponse["frontend.result.inlinemessage"]; ok && v != "" {
 				fmt.Fprintf(os.Stdout, "\n# %s\n%s\n", name, v)
 			}
 		}
+	}
+	if exitCode != 0 {
+		return exitCodeError(exitCode)
 	}
 	return nil
 }
@@ -409,18 +529,7 @@ func bakeEnvFiles(lookup func(string) (string, bool)) ([]string, error) {
 	if !ok || raw == "" {
 		return nil, nil
 	}
-	var out []string
-	for _, f := range strings.Split(raw, sep) {
-		f = strings.TrimSpace(f)
-		if f == "" {
-			continue
-		}
-		if _, err := os.Stat(f); err != nil {
-			return nil, err
-		}
-		out = append(out, f)
-	}
-	return out, nil
+	return cleanPaths(strings.Split(raw, sep))
 }
 
 func findDefaultBakeFiles() []string {
