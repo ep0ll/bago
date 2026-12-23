@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"os"
 	"path"
 	"slices"
 	"sort"
@@ -30,6 +31,7 @@ type ResolvedResult struct {
 	StageRefs      map[string]*StageRef
 	SourceTargets  map[string]*Target
 	NamedLLBInputs map[string]map[string]llb.State
+	Linked         map[string]bool
 }
 
 // Resolve resolves target/group names (or defaults to "default"), expands
@@ -111,6 +113,14 @@ func (c *Context) Resolve(requested, overrides []string, ent *bake.EntitlementCo
 		}
 	}
 
+	// Track explicitly requested targets vs linked-only dependencies.
+	explicitTargets := map[string]bool{}
+	for name := range neededTargets {
+		explicitTargets[name] = true
+	}
+	linkedOnly := map[string]bool{}
+	linkedEdges := map[string][]string{}
+
 	// Discover linked *Target dependencies referenced via ContextSource.
 	var visitDeps func(t *Target, stack []string) error
 	visitDeps = func(t *Target, stack []string) error {
@@ -127,6 +137,10 @@ func (c *Context) Resolve(requested, overrides []string, ent *bake.EntitlementCo
 			if slices.Contains(stack, dep.Name) {
 				return fmt.Errorf("infinite loop from %s to %s", t.Name, dep.Name)
 			}
+			if !explicitTargets[dep.Name] {
+				linkedOnly[dep.Name] = true
+			}
+			linkedEdges[t.Name] = append(linkedEdges[t.Name], dep.Name)
 			neededTargets[dep.Name] = dep
 			if err := visitDeps(dep, stack); err != nil {
 				return err
@@ -180,6 +194,10 @@ func (c *Context) Resolve(requested, overrides []string, ent *bake.EntitlementCo
 		if err := bt.AddOverrides(ovrMap[name], ent); err != nil {
 			return nil, fmt.Errorf("target %q: %w", name, err)
 		}
+		if linkedOnly[name] && len(bt.Outputs) == 0 {
+			bt.Outputs = []*buildflags.ExportEntry{{Type: "cacheonly"}}
+		}
+		normalizeBakeTarget(bt)
 		if bt.Context == nil {
 			dot := "."
 			bt.Context = &dot
@@ -235,6 +253,32 @@ func (c *Context) Resolve(requested, overrides []string, ent *bake.EntitlementCo
 		}
 	}
 
+	// Inherit entitlements and verify multi-platform subsets across linked targets.
+	for name, deps := range linkedEdges {
+		t, ok := bakeTargets[name]
+		if !ok {
+			continue
+		}
+		for _, depName := range dedupStrings(deps) {
+			dep, ok := bakeTargets[depName]
+			if !ok {
+				continue
+			}
+			if len(t.Platforms) > 1 && len(dep.Platforms) > 1 && !isSubset(t.Platforms, dep.Platforms) {
+				return nil, fmt.Errorf("target %q platforms (%s) must be a subset of linked target %q platforms (%s)",
+					name, strings.Join(t.Platforms, ","), depName, strings.Join(dep.Platforms, ","))
+			}
+			if len(dep.Entitlements) > 0 {
+				t.Entitlements = dedupStrings(append(t.Entitlements, dep.Entitlements...))
+			}
+		}
+	}
+
+	var linkedMap map[string]bool
+	if len(linkedOnly) > 0 {
+		linkedMap = linkedOnly
+	}
+
 	return &ResolvedResult{
 		Targets:        bakeTargets,
 		Groups:         resolvedGroups,
@@ -242,12 +286,25 @@ func (c *Context) Resolve(requested, overrides []string, ent *bake.EntitlementCo
 		StageRefs:      stageRefs,
 		SourceTargets:  neededTargets,
 		NamedLLBInputs: namedLLB,
+		Linked:         linkedMap,
 	}, nil
 }
 
 // ToBuildOpts converts resolved bake targets into buildx build.Options, wiring
 // LLB states onto Inputs.ContextState and NamedContexts[name].State.
 func (r *ResolvedResult) ToBuildOpts(inp *bake.Input) (map[string]build.Options, error) {
+	for name, t := range r.Targets {
+		if t == nil {
+			continue
+		}
+		if t.Context != nil && *t.Context == "-" {
+			return nil, fmt.Errorf("target %q: context cannot be '-'", name)
+		}
+		if t.Dockerfile != nil && *t.Dockerfile == "-" {
+			return nil, fmt.Errorf("target %q: dockerfile cannot be '-'", name)
+		}
+	}
+
 	for name := range r.LLBStates {
 		t := r.Targets[name]
 		if t == nil {
@@ -264,6 +321,34 @@ func (r *ResolvedResult) ToBuildOpts(inp *bake.Input) (map[string]build.Options,
 	bo, err := bake.TargetsToBuildOpt(r.Targets, inp)
 	if err != nil {
 		return nil, err
+	}
+
+	for name, t := range r.Targets {
+		if t == nil {
+			continue
+		}
+		opt, ok := bo[name]
+		if !ok {
+			continue
+		}
+		if len(t.Entitlements) > 0 {
+			opt.Allow = dedupStrings(append(opt.Allow, t.Entitlements...))
+		}
+		if len(t.Annotations) > 0 && len(opt.Exports) > 0 {
+			for i := range opt.Exports {
+				if opt.Exports[i].Attrs == nil {
+					opt.Exports[i].Attrs = map[string]string{}
+				}
+				for _, ann := range t.Annotations {
+					if k, v, ok := strings.Cut(ann, "="); ok {
+						if _, exists := opt.Exports[i].Attrs["annotation."+k]; !exists {
+							opt.Exports[i].Attrs["annotation."+k] = v
+						}
+					}
+				}
+			}
+		}
+		bo[name] = opt
 	}
 
 	for name, st := range r.LLBStates {
@@ -297,7 +382,8 @@ func (r *ResolvedResult) ToBuildOpts(inp *bake.Input) (map[string]build.Options,
 	return bo, nil
 }
 
-// MarshalJSON renders the resolved programmable build graph as JSON.
+// MarshalJSON renders the resolved programmable build graph as JSON, escaping
+// HCL interpolation sequences (${ and %{) without mutating r.Targets.
 func (r *ResolvedResult) MarshalJSON() ([]byte, error) {
 	stageMap := map[string]string{}
 	for name, ref := range r.StageRefs {
@@ -309,16 +395,35 @@ func (r *ResolvedResult) MarshalJSON() ([]byte, error) {
 	}
 	sort.Strings(llbNames)
 
+	escapedTargets := make(map[string]*bake.Target, len(r.Targets))
+	for name, t := range r.Targets {
+		if t == nil {
+			continue
+		}
+		cp := *t
+		cp.Annotations = escapeStringSlice(t.Annotations)
+		cp.Labels = escapeStringPtrMap(t.Labels)
+		cp.Args = escapeStringPtrMap(t.Args)
+		cp.ExtraHosts = escapeStringPtrMap(t.ExtraHosts)
+		if t.DockerfileInline != nil {
+			esc := escapeBakeInterp(*t.DockerfileInline)
+			cp.DockerfileInline = &esc
+		}
+		escapedTargets[name] = &cp
+	}
+
 	def := struct {
 		Group  map[string]*bake.Group  `json:"group,omitempty"`
 		Target map[string]*bake.Target `json:"target"`
 		LLB    []string                `json:"llb,omitempty"`
 		Stages map[string]string       `json:"stages,omitempty"`
+		Linked map[string]bool         `json:"linked,omitempty"`
 	}{
 		Group:  r.Groups,
-		Target: r.Targets,
+		Target: escapedTargets,
 		LLB:    llbNames,
 		Stages: stageMap,
+		Linked: r.Linked,
 	}
 	return json.MarshalIndent(def, "", "  ")
 }
@@ -545,6 +650,26 @@ func matchNames(groups map[string]*Group, targets map[string]*Target, pattern st
 	return out
 }
 
+func normalizeBakeTarget(bt *bake.Target) {
+	if bt == nil {
+		return
+	}
+	bt.Tags = removeDupesStr(bt.Tags)
+	bt.Platforms = removeDupesStr(bt.Platforms)
+	bt.Annotations = removeDupesStr(bt.Annotations)
+	bt.NoCacheFilter = removeDupesStr(bt.NoCacheFilter)
+	bt.Ulimits = removeDupesStr(bt.Ulimits)
+	if bt.NetworkMode != nil && *bt.NetworkMode == "host" {
+		bt.Entitlements = append(bt.Entitlements, "network.host")
+	}
+	bt.Entitlements = removeDupesStr(bt.Entitlements)
+	for k, v := range bt.Contexts {
+		if v == "" {
+			delete(bt.Contexts, k)
+		}
+	}
+}
+
 func parseOverrides(bc *bake.Config, raw []string) (map[string]map[string]bake.Override, error) {
 	if len(raw) == 0 {
 		return map[string]map[string]bake.Override{}, nil
@@ -558,8 +683,20 @@ func parseOverrides(bc *bake.Config, raw []string) (map[string]map[string]bake.O
 			keyPart = strings.TrimSuffix(keyPart, "+")
 		}
 		pattern, field, hasDot := strings.Cut(keyPart, ".")
-		if !hasDot || !hasEq {
+		if !hasDot {
 			return nil, fmt.Errorf("invalid override %s, expected target.field=value", item)
+		}
+		base, subkey, hasSub := strings.Cut(field, ".")
+		if !hasEq {
+			if base == "args" && hasSub && envLookupAllowed() {
+				envVal, ok := os.LookupEnv(subkey)
+				if !ok {
+					continue
+				}
+				val = envVal
+			} else {
+				return nil, fmt.Errorf("invalid override %s, expected target.field=value", item)
+			}
 		}
 
 		matched := false
@@ -576,11 +713,12 @@ func parseOverrides(bc *bake.Config, raw []string) (map[string]map[string]bake.O
 				out[t.Name] = map[string]bake.Override{}
 			}
 			ov := out[t.Name][field]
-			base, _, _ := strings.Cut(field, ".")
 			switch base {
 			case "output", "cache-to", "cache-from", "tags", "platform", "secrets", "ssh", "attest", "entitlements", "network", "annotations", "policy", "no-cache-filter", "ulimits":
 				ov.Append = appendTo
 				ov.ArrValue = append(ov.ArrValue, val)
+			case "args", "labels", "contexts", "extra-hosts", "resources":
+				ov.Value = val
 			default:
 				ov.Value = val
 			}
