@@ -42,7 +42,7 @@ const (
 	sourceDateEpochEnv   = "SOURCE_DATE_EPOCH"
 )
 
-var defaultGoBakeFiles = []string{
+var defaultGoBakeFiles = [...]string{
 	"docker-bake.go",
 	"bago.go",
 	"bake.go",
