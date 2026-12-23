@@ -1,0 +1,6 @@
+FROM alpine:3.21
+ARG TAG=dev
+ARG ENV=dev
+COPY --from=gen /generated/build-info.txt /etc/build-info.txt
+RUN echo "api tag=${TAG} env=${ENV}" > /etc/service.txt
+CMD ["cat", "/etc/service.txt"]

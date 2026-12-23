@@ -1,0 +1,4 @@
+FROM alpine:3.21
+COPY --from=gen /generated/build-info.txt /etc/build-info.txt
+RUN echo "web" > /etc/service.txt
+CMD ["cat", "/etc/service.txt"]
